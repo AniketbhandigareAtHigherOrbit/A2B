@@ -1,0 +1,1366 @@
+/*
+  ESP32 Agricultural A2B Multi-Waypoint Navigation Machine
+
+  Libraries used exactly as requested:
+  - WiFi
+  - WebServer
+  - Wire
+  - SPI
+  - SD
+  - TinyGPSPlus
+  - mcp_can
+  - DFRobot_BMM150
+  - math
+
+  Hardware wiring:
+  GPS UART2: RX=16, TX=17
+  I2C: SDA=21, SCL=22
+  SPI shared: SCK=18, MISO=19, MOSI=23
+  MCP2515: CS=15, INT=4
+  SD card: CS=5
+
+  CAN TX:
+  Left wheel  = 0x0CF1041E extended 29-bit
+  Rotor       = 0x0CF1051E extended 29-bit
+  Right wheel = 0x0CF1061E extended 29-bit
+
+  Rotor logic:
+  OFF     => 00 00 00 00 00 00 00 00
+  ON FWD  => 28 0A 01 01 00 00 00 00
+  ON REV  => 28 0A 01 02 00 00 00 00
+
+  Important:
+  - Feedback CAN IDs are placeholders. Update when your controller feedback frame is finalized.
+  - Leaflet/Mapbox map tiles need internet on phone/laptop. If ESP32 is only AP without internet, map may not load.
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <TinyGPSPlus.h>
+#include <mcp_can.h>
+#include <DFRobot_BMM150.h>
+#include <math.h>
+
+/* ===================== WIFI CONFIG ===================== */
+
+const char *WIFI_AP_SSID = "A2B_MACHINE";
+const char *WIFI_AP_PASS = "12345678";
+
+/* Optional internet WiFi for online map tiles. Leave empty if not needed. */
+const char *WIFI_STA_SSID = "";
+const char *WIFI_STA_PASS = "";
+
+/* Put your Mapbox token here if you want satellite map. Keep blank for OpenStreetMap. */
+const char *MAPBOX_TOKEN = "";
+
+/* ===================== PIN CONFIG ===================== */
+
+static const uint8_t PIN_SPI_SCK  = 18;
+static const uint8_t PIN_SPI_MISO = 19;
+static const uint8_t PIN_SPI_MOSI = 23;
+static const uint8_t PIN_CAN_CS   = 15;
+static const uint8_t PIN_CAN_INT  = 4;
+static const uint8_t PIN_SD_CS    = 5;
+static const uint8_t PIN_I2C_SDA  = 21;
+static const uint8_t PIN_I2C_SCL  = 22;
+static const uint8_t PIN_GPS_RX   = 16;
+static const uint8_t PIN_GPS_TX   = 17;
+
+static const uint32_t GPS_BAUD = 9600;
+static const uint32_t GPS_RX_BUFFER_SIZE = 4096;
+static const uint32_t GPS_STALE_MS = 3500;
+static const uint32_t GPS_UART_RESTART_MS = 6000;
+
+/* ===================== CAN CONFIG ===================== */
+
+static const uint32_t CAN_ID_LEFT_TX  = 0x0CF1041EUL;
+static const uint32_t CAN_ID_ROTOR_TX = 0x0CF1051EUL;
+static const uint32_t CAN_ID_RIGHT_TX = 0x0CF1061EUL;
+
+/* PLACEHOLDER feedback IDs. Replace with real feedback IDs and set this true. */
+static const bool ENABLE_PLACEHOLDER_FEEDBACK_DECODE = false;
+static const uint32_t CAN_ID_LEFT_FB_PLACEHOLDER  = 0x18FF0401UL;
+static const uint32_t CAN_ID_RIGHT_FB_PLACEHOLDER = 0x18FF0601UL;
+
+/* ===================== MACHINE CONFIG ===================== */
+
+static const uint16_t WHEEL_MAX_RPM = 1300;
+static const uint16_t ROTOR_FIXED_RPM = 2600;
+
+static const float WAYPOINT_REACHED_M = 1.5f;
+static const float ALIGN_HEADING_OK_DEG = 10.0f;
+static const float DRIVE_REALIGN_DEG = 35.0f;
+static const float CROSS_TRACK_GAIN = 3.0f;
+static const float HEADING_GAIN = 6.0f;
+static const uint16_t AUTO_BASE_RPM = 450;
+static const uint16_t ALIGN_TURN_RPM = 280;
+
+static const uint32_t REMOTE_TIMEOUT_MS = 700;
+static const uint32_t CAN_TX_PERIOD_MS = 100;
+static const uint32_t LOG_PERIOD_MS = 500;
+static const uint32_t LOG_FLUSH_PERIOD_MS = 3000;
+static const uint32_t DEBUG_PRINT_PERIOD_MS = 1000;
+
+static const uint8_t MAX_WAYPOINTS = 24;
+static const uint8_t MAX_TRAIL = 100;
+
+/* ===================== ENUMS ===================== */
+
+enum RunState : uint8_t {
+  ST_IDLE = 0,
+  ST_ALIGN,
+  ST_DRIVE,
+  ST_ROUTE_DONE,
+  ST_STOPPED,
+  ST_ESTOP,
+  ST_FAULT
+};
+
+enum DirectionCmd : uint8_t {
+  CMD_STOP = 0,
+  CMD_FWD  = 1,
+  CMD_REV  = 2
+};
+
+/* ===================== DATA STRUCTS ===================== */
+
+struct GeoPoint {
+  double lat;
+  double lon;
+};
+
+struct MachineState {
+  RunState runState;
+  char lastEvent[64];
+
+  GeoPoint selfPos;
+  GeoPoint pointA;
+  GeoPoint pointB;
+  GeoPoint waypoints[MAX_WAYPOINTS];
+  uint8_t waypointCount;
+  uint8_t currentTargetIndex;
+  bool routeArmed;
+  bool routeCompleted;
+
+  GeoPoint trail[MAX_TRAIL];
+  uint8_t trailCount;
+
+  float distanceToTargetM;
+  float desiredTrackDeg;
+  float bearingToTargetDeg;
+  float targetHeadingDeg;
+  float headingDeg;
+  float headingErrorDeg;
+  float crossTrackErrorM;
+  float routeProgressPct;
+
+  uint16_t cmdLeftRpm;
+  uint16_t cmdRightRpm;
+  uint8_t cmdLeftDir;
+  uint8_t cmdRightDir;
+
+  uint16_t fbLeftRpm;
+  uint16_t fbRightRpm;
+
+  bool rotorEnable;
+  uint8_t rotorDirRequest;
+  uint16_t cmdRotorRpm;
+  uint8_t cmdRotorDir;
+
+  bool remoteMode;
+  int remoteThrottlePct;
+  int remoteSteerPct;
+  uint32_t lastRemoteMs;
+  bool remoteTimeoutActive;
+
+  bool gpsFix;
+  uint32_t gpsSats;
+  double gpsAlt;
+  double gpsSpeed;
+  uint32_t gpsChars;
+  uint32_t gpsGoodSentences;
+  uint32_t lastGpsPointMs;
+  uint32_t gpsLocationAgeMs;
+  uint32_t lastGpsByteMs;
+  uint32_t gpsRestartCounter;
+  bool gpsStale;
+
+  float imuRoll;
+  float imuPitch;
+  float imuYaw;
+
+  uint32_t logCounter;
+  uint32_t logFailCounter;
+  uint32_t canTxCounter;
+  uint32_t canTxFailCounter;
+};
+
+struct StateSnapshot {
+  MachineState s;
+  uint32_t millisNow;
+};
+
+/* ===================== GLOBAL OBJECTS ===================== */
+
+SemaphoreHandle_t stateMutex;
+MachineState gState;
+
+WebServer server(80);
+TinyGPSPlus gps;
+HardwareSerial GPSSerial(2);
+MCP_CAN CAN0(PIN_CAN_CS);
+DFRobot_BMM150_I2C bmm(&Wire, I2C_ADDRESS_4);
+
+bool bmmReady = false;
+bool sdReady = false;
+bool canReady = false;
+File logFile;
+
+/* ===================== BASIC HELPERS ===================== */
+
+static void initState() {
+  memset(&gState, 0, sizeof(gState));
+  gState.runState = ST_IDLE;
+  strncpy(gState.lastEvent, "BOOT", sizeof(gState.lastEvent) - 1);
+  gState.rotorDirRequest = CMD_FWD;
+  gState.cmdRotorDir = CMD_STOP;
+  gState.remoteTimeoutActive = true;
+  gState.gpsLocationAgeMs = 999999;
+  gState.lastGpsByteMs = 0;
+  gState.gpsRestartCounter = 0;
+  gState.gpsStale = true;
+}
+
+static const char *stateName(RunState st) {
+  switch (st) {
+    case ST_IDLE: return "ST_IDLE";
+    case ST_ALIGN: return "ST_ALIGN";
+    case ST_DRIVE: return "ST_DRIVE";
+    case ST_ROUTE_DONE: return "ST_ROUTE_DONE";
+    case ST_STOPPED: return "ST_STOPPED";
+    case ST_ESTOP: return "ST_ESTOP";
+    case ST_FAULT: return "ST_FAULT";
+    default: return "UNKNOWN";
+  }
+}
+
+static float degToRad(float d) { return d * PI / 180.0f; }
+static float radToDeg(float r) { return r * 180.0f / PI; }
+
+static float wrap360(float deg) {
+  while (deg < 0.0f) deg += 360.0f;
+  while (deg >= 360.0f) deg -= 360.0f;
+  return deg;
+}
+
+static float angleError(float targetDeg, float currentDeg) {
+  float e = targetDeg - currentDeg;
+  while (e > 180.0f) e -= 360.0f;
+  while (e < -180.0f) e += 360.0f;
+  return e;
+}
+
+static double distanceMeters(const GeoPoint &a, const GeoPoint &b) {
+  const double R = 6371000.0;
+  double lat1 = degToRad(a.lat);
+  double lat2 = degToRad(b.lat);
+  double dlat = degToRad(b.lat - a.lat);
+  double dlon = degToRad(b.lon - a.lon);
+  double h = sin(dlat / 2.0) * sin(dlat / 2.0) + cos(lat1) * cos(lat2) * sin(dlon / 2.0) * sin(dlon / 2.0);
+  return R * 2.0 * atan2(sqrt(h), sqrt(1.0 - h));
+}
+
+static float bearingDeg(const GeoPoint &a, const GeoPoint &b) {
+  double lat1 = degToRad(a.lat);
+  double lat2 = degToRad(b.lat);
+  double dlon = degToRad(b.lon - a.lon);
+  double y = sin(dlon) * cos(lat2);
+  double x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dlon);
+  return wrap360(radToDeg(atan2(y, x)));
+}
+
+static float crossTrackErrorMeters(const GeoPoint &a, const GeoPoint &b, const GeoPoint &p) {
+  if ((a.lat == b.lat) && (a.lon == b.lon)) return 0.0f;
+  const double R = 6371000.0;
+  double d13 = distanceMeters(a, p) / R;
+  double brg13 = degToRad(bearingDeg(a, p));
+  double brg12 = degToRad(bearingDeg(a, b));
+  return (float)(asin(sin(d13) * sin(brg13 - brg12)) * R);
+}
+
+static void setEventLocked(const char *msg) {
+  strncpy(gState.lastEvent, msg, sizeof(gState.lastEvent) - 1);
+  gState.lastEvent[sizeof(gState.lastEvent) - 1] = '\0';
+}
+
+static StateSnapshot getSnapshot() {
+  StateSnapshot snap;
+  snap.millisNow = millis();
+  memset(&snap.s, 0, sizeof(snap.s));
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    snap.s = gState;
+    xSemaphoreGive(stateMutex);
+  }
+  return snap;
+}
+
+static void stopWheelsLocked() {
+  gState.cmdLeftRpm = 0;
+  gState.cmdRightRpm = 0;
+  gState.cmdLeftDir = CMD_STOP;
+  gState.cmdRightDir = CMD_STOP;
+}
+
+static void stopAllLocked() {
+  stopWheelsLocked();
+  gState.rotorEnable = false;
+  gState.cmdRotorRpm = 0;
+  gState.cmdRotorDir = CMD_STOP;
+}
+
+static void sanitizeRotorLocked() {
+  if (gState.rotorEnable && gState.rotorDirRequest == CMD_FWD) {
+    gState.cmdRotorRpm = ROTOR_FIXED_RPM;
+    gState.cmdRotorDir = CMD_FWD;
+  } else if (gState.rotorEnable && gState.rotorDirRequest == CMD_REV) {
+    gState.cmdRotorRpm = ROTOR_FIXED_RPM;
+    gState.cmdRotorDir = CMD_REV;
+  } else {
+    gState.cmdRotorRpm = 0;
+    gState.cmdRotorDir = CMD_STOP;
+  }
+}
+
+/* ===================== SENSOR + NAV ===================== */
+
+static void readIMUPlaceholder() {
+  /* Add your exact IMU library/register read here. Kept compile-safe. */
+}
+
+static void updateHeadingFromBMM150Locked() {
+  if (!bmmReady) return;
+
+  sBmm150MagData_t magData = bmm.getGeomagneticData();
+  float heading = atan2((float)magData.y, (float)magData.x);
+  heading = radToDeg(heading);
+  heading = wrap360(heading);
+
+  gState.headingDeg = heading;
+}
+
+static void updateGpsLocked() {
+  gState.gpsChars = gps.charsProcessed();
+  gState.gpsGoodSentences = gps.passedChecksum();
+  gState.gpsLocationAgeMs = gps.location.isValid() ? gps.location.age() : 999999;
+
+  uint32_t now = millis();
+  bool locationFresh = gps.location.isValid() && gps.location.age() < GPS_STALE_MS;
+  bool serialFresh = (gState.lastGpsByteMs != 0) && ((now - gState.lastGpsByteMs) < GPS_UART_RESTART_MS);
+
+  gState.gpsFix = locationFresh;
+  gState.gpsStale = (!locationFresh || !serialFresh);
+  gState.gpsSats = gps.satellites.isValid() ? gps.satellites.value() : 0;
+  gState.gpsAlt = gps.altitude.isValid() ? gps.altitude.meters() : 0.0;
+  gState.gpsSpeed = gps.speed.isValid() ? gps.speed.kmph() : 0.0;
+
+  if (locationFresh) {
+    double newLat = gps.location.lat();
+    double newLon = gps.location.lng();
+
+    bool changed = (fabs(newLat - gState.selfPos.lat) > 0.00000005) ||
+                   (fabs(newLon - gState.selfPos.lon) > 0.00000005);
+
+    gState.selfPos.lat = newLat;
+    gState.selfPos.lon = newLon;
+
+    if (changed || gState.lastGpsPointMs == 0) {
+      gState.lastGpsPointMs = now;
+    }
+
+    if (gState.trailCount == 0) {
+      gState.trail[gState.trailCount] = gState.selfPos;
+      gState.trailCount++;
+    } else {
+      GeoPoint last = gState.trail[gState.trailCount - 1];
+      if (distanceMeters(last, gState.selfPos) > 0.5) {
+        if (gState.trailCount < MAX_TRAIL) {
+          gState.trail[gState.trailCount] = gState.selfPos;
+          gState.trailCount++;
+        } else {
+          memmove(&gState.trail[0], &gState.trail[1], sizeof(GeoPoint) * (MAX_TRAIL - 1));
+          gState.trail[MAX_TRAIL - 1] = gState.selfPos;
+        }
+      }
+    }
+  }
+}
+static void updateNavValuesLocked() {
+  if (gState.waypointCount == 0 || gState.currentTargetIndex >= gState.waypointCount) {
+    gState.distanceToTargetM = 0.0f;
+    gState.routeProgressPct = gState.routeCompleted ? 100.0f : 0.0f;
+    return;
+  }
+
+  gState.pointB = gState.waypoints[gState.currentTargetIndex];
+  if (gState.currentTargetIndex == 0) {
+    gState.pointA = gState.selfPos;
+  } else {
+    gState.pointA = gState.waypoints[gState.currentTargetIndex - 1];
+  }
+
+  gState.distanceToTargetM = distanceMeters(gState.selfPos, gState.pointB);
+  gState.desiredTrackDeg = bearingDeg(gState.pointA, gState.pointB);
+  gState.bearingToTargetDeg = bearingDeg(gState.selfPos, gState.pointB);
+  gState.crossTrackErrorM = crossTrackErrorMeters(gState.pointA, gState.pointB, gState.selfPos);
+
+  float xtrackHeadingCorrection = constrain(gState.crossTrackErrorM * CROSS_TRACK_GAIN, -30.0f, 30.0f);
+  gState.targetHeadingDeg = wrap360(gState.bearingToTargetDeg - xtrackHeadingCorrection);
+  gState.headingErrorDeg = angleError(gState.targetHeadingDeg, gState.headingDeg);
+
+  if (gState.waypointCount > 0) {
+    gState.routeProgressPct = constrain(((float)gState.currentTargetIndex / (float)gState.waypointCount) * 100.0f, 0.0f, 100.0f);
+  }
+}
+
+/* ===================== CONTROL ===================== */
+
+static void computeRemoteWheelsLocked() {
+  uint32_t age = millis() - gState.lastRemoteMs;
+  gState.remoteTimeoutActive = (age > REMOTE_TIMEOUT_MS);
+
+  if (gState.remoteTimeoutActive) {
+    stopWheelsLocked();
+    return;
+  }
+
+  int throttle = constrain(gState.remoteThrottlePct, -100, 100);
+  int steer = constrain(gState.remoteSteerPct, -100, 100);
+
+  int base = map(abs(throttle), 0, 100, 0, WHEEL_MAX_RPM);
+  int diff = map(abs(steer), 0, 100, 0, WHEEL_MAX_RPM);
+
+  int left = base;
+  int right = base;
+
+  if (steer > 0) {
+    left += diff;
+    right -= diff;
+  } else if (steer < 0) {
+    left -= diff;
+    right += diff;
+  }
+
+  left = constrain(left, 0, (int)WHEEL_MAX_RPM);
+  right = constrain(right, 0, (int)WHEEL_MAX_RPM);
+
+  uint8_t dir = CMD_STOP;
+  if (throttle > 0) dir = CMD_FWD;
+  else if (throttle < 0) dir = CMD_REV;
+
+  if (base == 0) dir = CMD_STOP;
+
+  gState.cmdLeftRpm = left;
+  gState.cmdRightRpm = right;
+  gState.cmdLeftDir = (left > 0) ? dir : CMD_STOP;
+  gState.cmdRightDir = (right > 0) ? dir : CMD_STOP;
+}
+
+static void computeAutoWheelsLocked() {
+  if (!gState.routeArmed || gState.waypointCount == 0 || !gState.gpsFix || gState.gpsStale) {
+    stopWheelsLocked();
+    return;
+  }
+
+  if (gState.currentTargetIndex >= gState.waypointCount) {
+    stopWheelsLocked();
+    gState.routeCompleted = true;
+    gState.routeArmed = false;
+    gState.runState = ST_ROUTE_DONE;
+    return;
+  }
+
+  if (gState.distanceToTargetM <= WAYPOINT_REACHED_M) {
+    gState.currentTargetIndex++;
+
+    if (gState.currentTargetIndex >= gState.waypointCount) {
+      stopWheelsLocked();
+      gState.routeCompleted = true;
+      gState.routeArmed = false;
+      gState.runState = ST_ROUTE_DONE;
+      gState.routeProgressPct = 100.0f;
+      setEventLocked("ROUTE_DONE");
+      return;
+    }
+
+    gState.runState = ST_ALIGN;
+    setEventLocked("WAYPOINT_REACHED_NEXT_TARGET");
+    return;
+  }
+
+  switch (gState.runState) {
+    case ST_IDLE:
+    case ST_STOPPED:
+      stopWheelsLocked();
+      break;
+
+    case ST_ALIGN: {
+      float err = gState.headingErrorDeg;
+      if (fabs(err) <= ALIGN_HEADING_OK_DEG) {
+        gState.runState = ST_DRIVE;
+        setEventLocked("ALIGN_OK_DRIVE");
+        stopWheelsLocked();
+        break;
+      }
+
+      gState.cmdLeftRpm = ALIGN_TURN_RPM;
+      gState.cmdRightRpm = ALIGN_TURN_RPM;
+
+      if (err > 0) {
+        gState.cmdLeftDir = CMD_FWD;
+        gState.cmdRightDir = CMD_REV;
+      } else {
+        gState.cmdLeftDir = CMD_REV;
+        gState.cmdRightDir = CMD_FWD;
+      }
+      break;
+    }
+
+    case ST_DRIVE: {
+      if (fabs(gState.headingErrorDeg) > DRIVE_REALIGN_DEG) {
+        gState.runState = ST_ALIGN;
+        setEventLocked("HEADING_ERROR_REALIGN");
+        stopWheelsLocked();
+        break;
+      }
+
+      int correction = (int)constrain(gState.headingErrorDeg * HEADING_GAIN, -350.0f, 350.0f);
+      int left = AUTO_BASE_RPM + correction;
+      int right = AUTO_BASE_RPM - correction;
+
+      left = constrain(left, 0, (int)WHEEL_MAX_RPM);
+      right = constrain(right, 0, (int)WHEEL_MAX_RPM);
+
+      gState.cmdLeftRpm = left;
+      gState.cmdRightRpm = right;
+      gState.cmdLeftDir = (left > 0) ? CMD_FWD : CMD_STOP;
+      gState.cmdRightDir = (right > 0) ? CMD_FWD : CMD_STOP;
+      break;
+    }
+
+    case ST_ROUTE_DONE:
+    case ST_ESTOP:
+    case ST_FAULT:
+    default:
+      stopWheelsLocked();
+      break;
+  }
+}
+
+/* ===================== CAN ===================== */
+
+static bool canSendCommand(uint32_t canId, uint16_t rpm, uint8_t enable, uint8_t dir) {
+  uint8_t data[8];
+  memset(data, 0, sizeof(data));
+
+  data[0] = (uint8_t)(rpm & 0xFF);
+  data[1] = (uint8_t)((rpm >> 8) & 0xFF);
+  data[2] = enable ? 1 : 0;
+  data[3] = dir;
+
+  for (uint8_t attempt = 0; attempt < 2; attempt++) {
+    byte rc = CAN0.sendMsgBuf(canId, 1, 8, data);   // ext=1
+    if (rc == CAN_OK) return true;
+    delayMicroseconds(300);
+  }
+  return false;
+}
+
+static void decodeCanFeedback(uint32_t rxId, uint8_t len, uint8_t *buf) {
+  if (!ENABLE_PLACEHOLDER_FEEDBACK_DECODE) return;
+  if (len < 2) return;
+
+  uint16_t rpm = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+    if (rxId == CAN_ID_LEFT_FB_PLACEHOLDER) gState.fbLeftRpm = rpm;
+    else if (rxId == CAN_ID_RIGHT_FB_PLACEHOLDER) gState.fbRightRpm = rpm;
+    xSemaphoreGive(stateMutex);
+  }
+}
+
+static void readCanFeedback() {
+  if (!canReady) return;
+
+  while (CAN0.checkReceive() == CAN_MSGAVAIL) {
+    long unsigned int rxId = 0;
+    byte len = 0;
+    byte buf[8];
+    CAN0.readMsgBuf(&rxId, &len, buf);
+    decodeCanFeedback((uint32_t)rxId, len, buf);
+  }
+}
+
+static bool initCAN() {
+  pinMode(PIN_CAN_INT, INPUT_PULLUP);
+
+  if (CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_8MHZ) == CAN_OK) {
+    CAN0.setMode(MCP_NORMAL);
+    Serial.println("CAN OK: MCP2515 8 MHz");
+    return true;
+  }
+
+  delay(100);
+
+  if (CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_16MHZ) == CAN_OK) {
+    CAN0.setMode(MCP_NORMAL);
+    Serial.println("CAN OK: MCP2515 16 MHz");
+    return true;
+  }
+
+  Serial.println("CAN FAIL: MCP2515 not initialized");
+  return false;
+}
+
+/* ===================== SD LOGGING ===================== */
+
+static void openLogFile() {
+  if (!sdReady) return;
+
+  char filename[32];
+  for (uint16_t i = 0; i < 1000; i++) {
+    snprintf(filename, sizeof(filename), "/a2b_%03u.csv", i);
+    if (!SD.exists(filename)) {
+      logFile = SD.open(filename, FILE_WRITE);
+      break;
+    }
+  }
+
+  if (logFile) {
+    logFile.println("seq,millis,state,event,self_lat,self_lon,target_index,target_lat,target_lon,distance_to_target,target_heading,current_heading,heading_error,cross_track_error,left_cmd_rpm,left_cmd_dir,right_cmd_rpm,right_cmd_dir,rotor_cmd_rpm,rotor_cmd_dir,left_fb_rpm,right_fb_rpm,gps_fix,sats,gps_speed,remote_mode,remote_timeout,remote_throttle,remote_steer");
+    logFile.flush();
+  }
+}
+
+static void logSnapshotCsv(const StateSnapshot &snap) {
+  if (!sdReady || !logFile) return;
+
+  String line;
+  line.reserve(380);
+
+  line += String(snap.s.logCounter + 1); line += ',';
+  line += String(snap.millisNow); line += ',';
+  line += stateName(snap.s.runState); line += ',';
+  line += snap.s.lastEvent; line += ',';
+  line += String(snap.s.selfPos.lat, 7); line += ',';
+  line += String(snap.s.selfPos.lon, 7); line += ',';
+  line += String(snap.s.currentTargetIndex); line += ',';
+  line += String(snap.s.pointB.lat, 7); line += ',';
+  line += String(snap.s.pointB.lon, 7); line += ',';
+  line += String(snap.s.distanceToTargetM, 2); line += ',';
+  line += String(snap.s.targetHeadingDeg, 2); line += ',';
+  line += String(snap.s.headingDeg, 2); line += ',';
+  line += String(snap.s.headingErrorDeg, 2); line += ',';
+  line += String(snap.s.crossTrackErrorM, 2); line += ',';
+  line += String(snap.s.cmdLeftRpm); line += ',';
+  line += String(snap.s.cmdLeftDir); line += ',';
+  line += String(snap.s.cmdRightRpm); line += ',';
+  line += String(snap.s.cmdRightDir); line += ',';
+  line += String(snap.s.cmdRotorRpm); line += ',';
+  line += String(snap.s.cmdRotorDir); line += ',';
+  line += String(snap.s.fbLeftRpm); line += ',';
+  line += String(snap.s.fbRightRpm); line += ',';
+  line += String(snap.s.gpsFix ? 1 : 0); line += ',';
+  line += String(snap.s.gpsSats); line += ',';
+  line += String(snap.s.gpsSpeed, 2); line += ',';
+  line += String(snap.s.remoteMode ? 1 : 0); line += ',';
+  line += String(snap.s.remoteTimeoutActive ? 1 : 0); line += ',';
+  line += String(snap.s.remoteThrottlePct); line += ',';
+  line += String(snap.s.remoteSteerPct);
+
+  size_t written = logFile.println(line);
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    if (written > 0) gState.logCounter++;
+    else gState.logFailCounter++;
+    xSemaphoreGive(stateMutex);
+  }
+}
+
+/* ===================== WEB HTML ===================== */
+
+static const char COMMON_HEAD[] PROGMEM = R"HTML(
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+body{font-family:Arial;margin:0;background:#101418;color:#e8eef5}header{padding:10px 14px;background:#18212b;display:flex;gap:12px;align-items:center;flex-wrap:wrap}a{color:#8dd3ff;text-decoration:none}.wrap{padding:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}.card{background:#18212b;border:1px solid #2b3a4b;border-radius:12px;padding:12px}.btn{border:0;border-radius:10px;padding:10px 14px;margin:3px;background:#2d6cdf;color:white;font-weight:700}.danger{background:#d63d3d}.ok{background:#159957}.warn{background:#cc8b00}.dark{background:#364150}#map,#tmap{height:440px;border-radius:12px}.kv{display:grid;grid-template-columns:140px 1fr;gap:5px;font-size:14px}.mono{font-family:Consolas,monospace}.slider{width:100%}
+</style>
+)HTML";
+
+static const char PLANNER_PAGE[] PROGMEM = R"HTML(
+<!doctype html><html><head><title>A2B Planner</title>%HEAD%</head><body>
+<header><b>A2B Planner</b><a href="/">Planner</a><a href="/remote">Remote</a><a href="/telemetry">Telemetry</a><a href="/download">Download CSV</a></header>
+<div class="wrap grid">
+  <div class="card" style="grid-column:span 2"><div id="map"></div></div>
+  <div class="card">
+    <h3>Main Controls</h3>
+    <button class="btn ok" onclick="api('/api/start')">Start Route</button>
+    <button class="btn warn" onclick="api('/api/stop')">Stop</button>
+    <button class="btn" onclick="api('/api/mode?m=remote')">Remote Mode</button>
+    <button class="btn" onclick="api('/api/mode?m=auto')">Auto Mode</button>
+    <button class="btn danger" onclick="api('/api/estop')">E-Stop</button>
+    <button class="btn dark" onclick="api('/api/reset')">Reset</button>
+    <h3>Route Builder</h3>
+    <button class="btn dark" onclick="api('/api/route/clear')">Clear Route</button>
+    <button class="btn dark" onclick="api('/api/trail/clear')">Clear Trail</button>
+    <h3>Rotor Controls</h3>
+    <p>Rotor fixed RPM: <b>2600</b></p>
+    <button class="btn ok" onclick="api('/api/rotor/on')">Rotor ON</button>
+    <button class="btn warn" onclick="api('/api/rotor/off')">Rotor OFF</button>
+    <button class="btn" onclick="api('/api/rotor/dir?d=fwd')">FWD</button>
+    <button class="btn" onclick="api('/api/rotor/dir?d=rev')">REV</button>
+  </div>
+  <div class="card"><h3>Safety / Status</h3><div id="safe" class="kv mono"></div></div>
+  <div class="card"><h3>Debug Status</h3><div id="dbg" class="kv mono"></div></div>
+</div>
+<script>
+let map=L.map('map').setView([18.52,73.85],18);
+let token='%MAPBOX_TOKEN%';
+if(token.length>10){L.tileLayer('https://api.mapbox.com/styles/v1/mapbox/satellite-streets-v12/tiles/256/{z}/{x}/{y}@2x?access_token='+token,{maxZoom:22}).addTo(map);}else{L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:22}).addTo(map);}
+let wpLayer=L.polyline([], {weight:4,color:'#ffffff'}).addTo(map), doneLayer=L.polyline([], {weight:5,color:'#21c45d'}).addTo(map), activeLayer=L.polyline([], {weight:5,color:'#ffd43b'}).addTo(map), trailLayer=L.polyline([], {weight:3,color:'#00d4ff'}).addTo(map), marker=L.marker([18.52,73.85]).addTo(map);
+let wpMarkers=[];
+function wpName(i){let s='';i++;while(i>0){let r=(i-1)%26;s=String.fromCharCode(65+r)+s;i=Math.floor((i-1)/26);}return s;}
+function clearWpMarkers(){wpMarkers.forEach(m=>map.removeLayer(m));wpMarkers=[];}
+function drawWaypoints(s){clearWpMarkers();let pts=s.waypoints.map(p=>[p.lat,p.lon]);wpLayer.setLatLngs(pts);let done=pts.slice(0,Math.min(s.currentTargetIndex+1,pts.length));doneLayer.setLatLngs(done);if(pts.length&&s.currentTargetIndex<pts.length){let activeStart=s.currentTargetIndex>0?pts[s.currentTargetIndex-1]:(s.self.lat&&s.self.lon?[s.self.lat,s.self.lon]:pts[0]);activeLayer.setLatLngs([activeStart,pts[s.currentTargetIndex]]);}else activeLayer.setLatLngs([]);s.waypoints.forEach((p,i)=>{let isTarget=i===s.currentTargetIndex&&!s.routeCompleted;let cls=isTarget?'background:#ffd43b;color:#000;border:2px solid #fff;':'background:#2d6cdf;color:#fff;border:2px solid #fff;';let icon=L.divIcon({className:'',html:`<div style="${cls}border-radius:50%;width:28px;height:28px;line-height:24px;text-align:center;font-weight:800;box-shadow:0 2px 8px #000">${wpName(i)}</div>`,iconSize:[28,28],iconAnchor:[14,14]});wpMarkers.push(L.marker([p.lat,p.lon],{icon}).addTo(map).bindTooltip(`${wpName(i)}${isTarget?' - Current Target':''}`));});}
+map.on('click',e=>api(`/api/waypoint/add?lat=${e.latlng.lat}&lon=${e.latlng.lng}`));
+async function api(u){await fetch(u);refresh();}
+function kv(id,arr){document.getElementById(id).innerHTML=arr.map(x=>`<div>${x[0]}</div><div>${x[1]}</div>`).join('');}
+async function refresh(){let s=await (await fetch('/api/status')).json();if(s.self.lat&&s.self.lon){marker.setLatLng([s.self.lat,s.self.lon]);map.panTo([s.self.lat,s.self.lon],{animate:false});}drawWaypoints(s);trailLayer.setLatLngs(s.trail.map(p=>[p.lat,p.lon]));kv('safe',[['State',s.state],['Event',s.event],['GPS',s.gpsFix?'FIX':'NO FIX'],['Sats',s.gpsSats],['GPS age',s.gpsLocationAgeMs],['Last GPS byte age',s.lastGpsByteAgeMs],['Last GPS point age',s.lastGpsPointAgeMs],['GPS stale',s.gpsStale],['GPS restarts',s.gpsRestartCounter],['Remote',s.remoteMode],['Timeout',s.remoteTimeoutActive],['Route armed',s.routeArmed],['Route done',s.routeCompleted],['Current Target',s.waypoints[s.currentTargetIndex]?wpName(s.currentTargetIndex):'-']]);kv('dbg',[['State',s.state],['Event',s.event],['Self',`${s.self.lat.toFixed(7)}, ${s.self.lon.toFixed(7)}`],['A',`${s.pointA.lat.toFixed(7)}, ${s.pointA.lon.toFixed(7)}`],['B',`${s.pointB.lat.toFixed(7)}, ${s.pointB.lon.toFixed(7)}`],['Dist->B',s.distanceToTargetM.toFixed(2)],['AB track',s.desiredTrackDeg.toFixed(2)],['Bearing->B',s.bearingToTargetDeg.toFixed(2)],['Target heading',s.targetHeadingDeg.toFixed(2)],['Heading',s.headingDeg.toFixed(2)],['Heading err',s.headingErrorDeg.toFixed(2)],['Xtrack',s.crossTrackErrorM.toFixed(2)],['CmdL',`${s.cmdLeftRpm} / ${s.cmdLeftDir}`],['CmdR',`${s.cmdRightRpm} / ${s.cmdRightDir}`],['FbL',s.fbLeftRpm],['FbR',s.fbRightRpm],['Log rows',s.logCounter],['Log fails',s.logFailCounter],['Rotor',`${s.cmdRotorRpm} / ${s.cmdRotorDir}`],['Rotor Enable',s.rotorEnable],['GPS chars',s.gpsChars],['GPS sentences',s.gpsGoodSentences]]);}
+setInterval(refresh,500);refresh();
+</script></body></html>
+)HTML";
+
+static const char REMOTE_PAGE[] PROGMEM = R"HTML(
+<!doctype html><html><head><title>A2B Remote</title>%HEAD%</head><body>
+<header><b>A2B Remote</b><a href="/">Planner</a><a href="/remote">Remote</a><a href="/telemetry">Telemetry</a></header>
+<div class="wrap grid">
+  <div class="card">
+    <h3>Remote Wheel Control</h3>
+    <button class="btn ok" onclick="api('/api/mode?m=remote')">Remote enable</button>
+    <button class="btn" onclick="api('/api/mode?m=auto')">Back to auto</button>
+    <button class="btn warn" onclick="api('/api/remote/stop')">Remote stop</button>
+    <p>Wheel throttle: <span id="tv">0</span>%</p><input class="slider" id="th" type="range" min="-100" max="100" value="0" oninput="send()">
+    <p>Wheel turn: <span id="sv">0</span>%</p><input class="slider" id="st" type="range" min="-100" max="100" value="0" oninput="send()">
+    <p>No rotor controls here. Rotor is controlled only from Planner page.</p>
+  </div>
+  <div class="card"><h3>Status</h3><div id="stat" class="kv mono"></div></div>
+</div>
+<script>
+async function api(u){await fetch(u);refresh();}
+async function send(){let t=+document.getElementById('th').value,s=+document.getElementById('st').value;document.getElementById('tv').innerText=t;document.getElementById('sv').innerText=s;await fetch(`/api/remote?throttle=${t}&steer=${s}`);}
+function kv(id,arr){document.getElementById(id).innerHTML=arr.map(x=>`<div>${x[0]}</div><div>${x[1]}</div>`).join('');}
+async function refresh(){let s=await (await fetch('/api/status')).json();kv('stat',[['State',s.state],['Remote',s.remoteMode],['Timeout',s.remoteTimeoutActive],['Age ms',s.lastRemoteAgeMs],['CmdL',`${s.cmdLeftRpm}/${s.cmdLeftDir}`],['CmdR',`${s.cmdRightRpm}/${s.cmdRightDir}`],['Rotor',`${s.cmdRotorRpm}/${s.cmdRotorDir}`]]);}
+setInterval(()=>{send();refresh();},250);refresh();
+</script></body></html>
+)HTML";
+
+static const char TELEMETRY_PAGE[] PROGMEM = R"HTML(
+<!doctype html><html><head><title>A2B Telemetry</title>%HEAD%</head><body>
+<header><b>A2B Telemetry</b><a href="/">Planner</a><a href="/remote">Remote</a><a href="/telemetry">Telemetry</a></header>
+<div class="wrap grid">
+  <div class="card" style="grid-column:span 2"><div id="tmap"></div></div>
+  <div class="card"><h3>Live Telemetry</h3><div id="cards" class="kv mono"></div></div>
+</div>
+<script>
+let map=L.map('tmap').setView([18.52,73.85],18);let token='%MAPBOX_TOKEN%';if(token.length>10){L.tileLayer('https://api.mapbox.com/styles/v1/mapbox/satellite-streets-v12/tiles/256/{z}/{x}/{y}@2x?access_token='+token,{maxZoom:22}).addTo(map);}else{L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:22}).addTo(map);}let marker=L.marker([18.52,73.85]).addTo(map),trail=L.polyline([],{weight:3,color:'#00d4ff'}).addTo(map),route=L.polyline([],{weight:4,color:'#ffd43b'}).addTo(map);let wpMarkers=[];function wpName(i){let s='';i++;while(i>0){let r=(i-1)%26;s=String.fromCharCode(65+r)+s;i=Math.floor((i-1)/26);}return s;}function drawWp(s){wpMarkers.forEach(m=>map.removeLayer(m));wpMarkers=[];route.setLatLngs(s.waypoints.map(p=>[p.lat,p.lon]));s.waypoints.forEach((p,i)=>{let isTarget=i===s.currentTargetIndex&&!s.routeCompleted;let icon=L.divIcon({className:'',html:`<div style="background:${isTarget?'#ffd43b':'#2d6cdf'};color:${isTarget?'#000':'#fff'};border:2px solid #fff;border-radius:50%;width:28px;height:28px;line-height:24px;text-align:center;font-weight:800">${wpName(i)}</div>`,iconSize:[28,28],iconAnchor:[14,14]});wpMarkers.push(L.marker([p.lat,p.lon],{icon}).addTo(map));});}
+function kv(id,arr){document.getElementById(id).innerHTML=arr.map(x=>`<div>${x[0]}</div><div>${x[1]}</div>`).join('');}
+async function refresh(){let s=await (await fetch('/api/status')).json();if(s.self.lat&&s.self.lon){marker.setLatLng([s.self.lat,s.self.lon]);map.panTo([s.self.lat,s.self.lon],{animate:false});}trail.setLatLngs(s.trail.map(p=>[p.lat,p.lon]));drawWp(s);kv('cards',[['State',s.state],['GPS',s.gpsFix],['Sats',s.gpsSats],['Speed km/h',s.gpsSpeed],['Heading',s.headingDeg.toFixed(2)],['Dist B',s.distanceToTargetM.toFixed(2)],['Left RPM',s.cmdLeftRpm],['Right RPM',s.cmdRightRpm],['Rotor RPM',s.cmdRotorRpm],['Logs',s.logCounter],['GPS age ms',s.gpsLocationAgeMs],['Byte age ms',s.lastGpsByteAgeMs],['Last point age ms',s.lastGpsPointAgeMs],['GPS stale',s.gpsStale],['GPS restarts',s.gpsRestartCounter],['Current Target',s.waypoints[s.currentTargetIndex]?wpName(s.currentTargetIndex):'-']]);}
+setInterval(refresh,500);refresh();
+</script></body></html>
+)HTML";
+
+static String injectPage(const char *page) {
+  String html = FPSTR(page);
+  html.replace("%HEAD%", FPSTR(COMMON_HEAD));
+  html.replace("%MAPBOX_TOKEN%", MAPBOX_TOKEN);
+  return html;
+}
+
+/* ===================== JSON STATUS ===================== */
+
+static void appendPointJson(String &out, const GeoPoint &p) {
+  out += "{\"lat\":";
+  out += String(p.lat, 7);
+  out += ",\"lon\":";
+  out += String(p.lon, 7);
+  out += "}";
+}
+
+static void appendBoolJson(String &out, bool v) {
+  out += v ? "true" : "false";
+}
+
+static void appendEscapedString(String &out, const char *s) {
+  while (*s) {
+    if (*s == '"') out += "\\\"";
+    else if (*s == '\\') out += "\\\\";
+    else out += *s;
+    s++;
+  }
+}
+
+static void handleStatus() {
+  StateSnapshot snap = getSnapshot();
+  String out;
+  out.reserve(9000);
+
+  out += "{";
+  out += "\"state\":\""; out += stateName(snap.s.runState); out += "\",";
+  out += "\"event\":\""; appendEscapedString(out, snap.s.lastEvent); out += "\",";
+  out += "\"waypointCount\":" + String(snap.s.waypointCount) + ",";
+  out += "\"currentTargetIndex\":" + String(snap.s.currentTargetIndex) + ",";
+  out += "\"routeArmed\":"; appendBoolJson(out, snap.s.routeArmed); out += ",";
+  out += "\"routeCompleted\":"; appendBoolJson(out, snap.s.routeCompleted); out += ",";
+  out += "\"distanceToTargetM\":" + String(snap.s.distanceToTargetM, 2) + ",";
+  out += "\"desiredTrackDeg\":" + String(snap.s.desiredTrackDeg, 2) + ",";
+  out += "\"bearingToTargetDeg\":" + String(snap.s.bearingToTargetDeg, 2) + ",";
+  out += "\"targetHeadingDeg\":" + String(snap.s.targetHeadingDeg, 2) + ",";
+  out += "\"headingDeg\":" + String(snap.s.headingDeg, 2) + ",";
+  out += "\"headingErrorDeg\":" + String(snap.s.headingErrorDeg, 2) + ",";
+  out += "\"crossTrackErrorM\":" + String(snap.s.crossTrackErrorM, 2) + ",";
+  out += "\"routeProgressPct\":" + String(snap.s.routeProgressPct, 2) + ",";
+
+  out += "\"cmdLeftRpm\":" + String(snap.s.cmdLeftRpm) + ",";
+  out += "\"cmdRightRpm\":" + String(snap.s.cmdRightRpm) + ",";
+  out += "\"cmdLeftDir\":" + String(snap.s.cmdLeftDir) + ",";
+  out += "\"cmdRightDir\":" + String(snap.s.cmdRightDir) + ",";
+  out += "\"fbLeftRpm\":" + String(snap.s.fbLeftRpm) + ",";
+  out += "\"fbRightRpm\":" + String(snap.s.fbRightRpm) + ",";
+  out += "\"cmdRotorRpm\":" + String(snap.s.cmdRotorRpm) + ",";
+  out += "\"cmdRotorDir\":" + String(snap.s.cmdRotorDir) + ",";
+  out += "\"rotorEnable\":"; appendBoolJson(out, snap.s.rotorEnable); out += ",";
+  out += "\"rotorSliderRpm\":" + String(ROTOR_FIXED_RPM) + ",";
+  out += "\"rotorDisplayRpm\":" + String(ROTOR_FIXED_RPM) + ",";
+
+  out += "\"logCounter\":" + String(snap.s.logCounter) + ",";
+  out += "\"logFailCounter\":" + String(snap.s.logFailCounter) + ",";
+  out += "\"remoteMode\":"; appendBoolJson(out, snap.s.remoteMode); out += ",";
+  out += "\"remoteThrottlePct\":" + String(snap.s.remoteThrottlePct) + ",";
+  out += "\"remoteSteerPct\":" + String(snap.s.remoteSteerPct) + ",";
+  out += "\"remoteTimeoutActive\":"; appendBoolJson(out, snap.s.remoteTimeoutActive); out += ",";
+  out += "\"lastRemoteAgeMs\":" + String(snap.millisNow - snap.s.lastRemoteMs) + ",";
+  out += "\"remoteTimeoutMs\":" + String(REMOTE_TIMEOUT_MS) + ",";
+
+  out += "\"gpsFix\":"; appendBoolJson(out, snap.s.gpsFix); out += ",";
+  out += "\"gpsSats\":" + String(snap.s.gpsSats) + ",";
+  out += "\"gpsAlt\":" + String(snap.s.gpsAlt, 2) + ",";
+  out += "\"gpsSpeed\":" + String(snap.s.gpsSpeed, 2) + ",";
+  out += "\"gpsChars\":" + String(snap.s.gpsChars) + ",";
+  out += "\"gpsGoodSentences\":" + String(snap.s.gpsGoodSentences) + ",";
+  out += "\"gpsLocationAgeMs\":" + String(snap.s.gpsLocationAgeMs) + ",";
+  out += "\"lastGpsPointAgeMs\":" + String(snap.s.lastGpsPointMs == 0 ? 999999 : (snap.millisNow - snap.s.lastGpsPointMs)) + ",";
+  out += "\"lastGpsByteAgeMs\":" + String(snap.s.lastGpsByteMs == 0 ? 999999 : (snap.millisNow - snap.s.lastGpsByteMs)) + ",";
+  out += "\"gpsRestartCounter\":" + String(snap.s.gpsRestartCounter) + ",";
+  out += "\"gpsStale\":"; appendBoolJson(out, snap.s.gpsStale); out += ",";
+
+  out += "\"self\":"; appendPointJson(out, snap.s.selfPos); out += ",";
+  out += "\"pointA\":"; appendPointJson(out, snap.s.pointA); out += ",";
+  out += "\"pointB\":"; appendPointJson(out, snap.s.pointB); out += ",";
+
+  out += "\"waypoints\":[";
+  for (uint8_t i = 0; i < snap.s.waypointCount; i++) {
+    if (i > 0) out += ",";
+    appendPointJson(out, snap.s.waypoints[i]);
+  }
+  out += "],";
+
+  out += "\"trail\":[";
+  for (uint8_t i = 0; i < snap.s.trailCount; i++) {
+    if (i > 0) out += ",";
+    appendPointJson(out, snap.s.trail[i]);
+  }
+  out += "]";
+  out += "}";
+
+  server.send(200, "application/json", out);
+}
+
+/* ===================== HTTP ROUTES ===================== */
+
+static void sendOk(const char *msg) {
+  server.send(200, "text/plain", msg);
+}
+
+static void handleAddWaypoint() {
+  if (!server.hasArg("lat") || !server.hasArg("lon")) {
+    server.send(400, "text/plain", "lat/lon missing");
+    return;
+  }
+
+  double lat = server.arg("lat").toDouble();
+  double lon = server.arg("lon").toDouble();
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (gState.waypointCount < MAX_WAYPOINTS) {
+      gState.waypoints[gState.waypointCount].lat = lat;
+      gState.waypoints[gState.waypointCount].lon = lon;
+      gState.waypointCount++;
+      setEventLocked("WAYPOINT_ADDED");
+    } else {
+      setEventLocked("WAYPOINT_LIMIT_FULL");
+    }
+    xSemaphoreGive(stateMutex);
+  }
+
+  sendOk("OK");
+}
+
+static void setupWebRoutes() {
+  server.on("/", []() { server.send(200, "text/html", injectPage(PLANNER_PAGE)); });
+  server.on("/remote", []() { server.send(200, "text/html", injectPage(REMOTE_PAGE)); });
+  server.on("/telemetry", []() { server.send(200, "text/html", injectPage(TELEMETRY_PAGE)); });
+  server.on("/api/status", handleStatus);
+  server.on("/api/waypoint/add", handleAddWaypoint);
+
+  server.on("/api/route/clear", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.waypointCount = 0;
+      gState.currentTargetIndex = 0;
+      gState.routeArmed = false;
+      gState.routeCompleted = false;
+      stopWheelsLocked();
+      gState.runState = ST_IDLE;
+      setEventLocked("ROUTE_CLEARED");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/trail/clear", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.trailCount = 0;
+      setEventLocked("TRAIL_CLEARED");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/start", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (gState.waypointCount > 0 && gState.gpsFix) {
+        gState.routeArmed = true;
+        gState.routeCompleted = false;
+        gState.currentTargetIndex = 0;
+        gState.remoteMode = false;
+        gState.runState = ST_ALIGN;
+        setEventLocked("ROUTE_STARTED");
+      } else {
+        setEventLocked("START_BLOCKED_NO_ROUTE_OR_GPS");
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/stop", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.routeArmed = false;
+      gState.runState = ST_STOPPED;
+      stopWheelsLocked();
+      setEventLocked("STOP_WHEELS_ONLY");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/estop", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.routeArmed = false;
+      gState.remoteMode = false;
+      gState.runState = ST_ESTOP;
+      stopAllLocked();
+      setEventLocked("ESTOP_ALL_STOP");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/reset", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.routeArmed = false;
+      gState.routeCompleted = false;
+      gState.remoteMode = false;
+      gState.remoteThrottlePct = 0;
+      gState.remoteSteerPct = 0;
+      gState.runState = ST_IDLE;
+      stopAllLocked();
+      setEventLocked("RESET_TO_IDLE");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/mode", []() {
+    String m = server.arg("m");
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (m == "remote") {
+        gState.remoteMode = true;
+        gState.routeArmed = false;
+        gState.runState = ST_STOPPED;
+        stopWheelsLocked();
+        setEventLocked("REMOTE_MODE");
+      } else {
+        gState.remoteMode = false;
+        gState.remoteThrottlePct = 0;
+        gState.remoteSteerPct = 0;
+        stopWheelsLocked();
+        gState.runState = ST_IDLE;
+        setEventLocked("AUTO_MODE");
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/remote", []() {
+    int throttle = server.hasArg("throttle") ? server.arg("throttle").toInt() : 0;
+    int steer = server.hasArg("steer") ? server.arg("steer").toInt() : 0;
+
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      if (gState.remoteMode) {
+        gState.remoteThrottlePct = constrain(throttle, -100, 100);
+        gState.remoteSteerPct = constrain(steer, -100, 100);
+        gState.lastRemoteMs = millis();
+        gState.remoteTimeoutActive = false;
+      }
+      xSemaphoreGive(stateMutex);
+    }
+
+    sendOk("OK");
+  });
+
+  server.on("/api/remote/stop", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.remoteThrottlePct = 0;
+      gState.remoteSteerPct = 0;
+      stopWheelsLocked();
+      setEventLocked("REMOTE_STOP_WHEELS_ONLY");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/rotor/on", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (gState.runState != ST_ESTOP) {
+        gState.rotorEnable = true;
+        sanitizeRotorLocked();
+        setEventLocked("ROTOR_ON");
+      }
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/rotor/off", []() {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gState.rotorEnable = false;
+      sanitizeRotorLocked();
+      setEventLocked("ROTOR_OFF");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/api/rotor/dir", []() {
+    String d = server.arg("d");
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (d == "rev") gState.rotorDirRequest = CMD_REV;
+      else gState.rotorDirRequest = CMD_FWD;
+      sanitizeRotorLocked();
+      setEventLocked("ROTOR_DIR_CHANGED");
+      xSemaphoreGive(stateMutex);
+    }
+    sendOk("OK");
+  });
+
+  server.on("/download", []() {
+    if (!sdReady || !logFile) {
+      server.send(404, "text/plain", "No log file");
+      return;
+    }
+
+    logFile.flush();
+
+    File root = SD.open("/");
+    File f;
+    String newest = "";
+
+    while ((f = root.openNextFile())) {
+      String name = f.name();
+      if (name.endsWith(".csv")) newest = name;
+      f.close();
+    }
+
+    if (newest.length() == 0) {
+      server.send(404, "text/plain", "No CSV found");
+      return;
+    }
+
+    File csv = SD.open("/" + newest, FILE_READ);
+    server.streamFile(csv, "text/csv");
+    csv.close();
+  });
+
+  server.begin();
+}
+
+static void restartGpsUart() {
+  GPSSerial.end();
+  delay(20);
+  GPSSerial.setRxBufferSize(GPS_RX_BUFFER_SIZE);
+  GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+}
+
+/* ===================== TASKS ===================== */
+
+void taskSensors(void *pv) {
+  uint32_t lastCharsSeen = 0;
+  uint32_t lastRestartCheckMs = 0;
+
+  for (;;) {
+    uint16_t readCount = 0;
+
+    while (GPSSerial.available() && readCount < 512) {
+      gps.encode((char)GPSSerial.read());
+      readCount++;
+    }
+
+    uint32_t now = millis();
+    uint32_t charsNow = gps.charsProcessed();
+
+    if (charsNow != lastCharsSeen) {
+      lastCharsSeen = charsNow;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+        gState.lastGpsByteMs = now;
+        xSemaphoreGive(stateMutex);
+      }
+    }
+
+    if ((now - lastRestartCheckMs) > 1000) {
+      lastRestartCheckMs = now;
+
+      bool gpsSerialDead = false;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+        gpsSerialDead = (gState.lastGpsByteMs != 0) && ((now - gState.lastGpsByteMs) > GPS_UART_RESTART_MS);
+        xSemaphoreGive(stateMutex);
+      }
+
+      if (gpsSerialDead) {
+        restartGpsUart();
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+          gState.gpsRestartCounter++;
+          gState.lastGpsByteMs = millis();
+          setEventLocked("GPS_UART_RESTARTED");
+          xSemaphoreGive(stateMutex);
+        }
+      }
+    }
+
+    readIMUPlaceholder();
+
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+      updateGpsLocked();
+      updateHeadingFromBMM150Locked();
+      updateNavValuesLocked();
+      xSemaphoreGive(stateMutex);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+void taskControl(void *pv) {
+  for (;;) {
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      if (gState.runState == ST_ESTOP || gState.runState == ST_FAULT) {
+        stopAllLocked();
+      } else {
+        if (gState.remoteMode) computeRemoteWheelsLocked();
+        else computeAutoWheelsLocked();
+        sanitizeRotorLocked();
+      }
+      xSemaphoreGive(stateMutex);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+void taskComms(void *pv) {
+  uint32_t lastTx = 0;
+
+  for (;;) {
+    readCanFeedback();
+
+    if (millis() - lastTx >= CAN_TX_PERIOD_MS) {
+      lastTx = millis();
+      StateSnapshot snap = getSnapshot();
+
+      bool okRotor = canSendCommand(CAN_ID_ROTOR_TX, snap.s.cmdRotorRpm, snap.s.cmdRotorRpm > 0, snap.s.cmdRotorDir);
+      delayMicroseconds(500);
+      bool okLeft = canSendCommand(CAN_ID_LEFT_TX, snap.s.cmdLeftRpm, snap.s.cmdLeftRpm > 0, snap.s.cmdLeftDir);
+      delayMicroseconds(500);
+      bool okRight = canSendCommand(CAN_ID_RIGHT_TX, snap.s.cmdRightRpm, snap.s.cmdRightRpm > 0, snap.s.cmdRightDir);
+
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        gState.canTxCounter += 3;
+        if (!okRotor || !okLeft || !okRight) gState.canTxFailCounter++;
+        xSemaphoreGive(stateMutex);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+void taskWebAndLog(void *pv) {
+  uint32_t lastLog = 0;
+  uint32_t lastFlush = 0;
+  uint32_t lastDebug = 0;
+
+  for (;;) {
+    server.handleClient();
+
+    uint32_t now = millis();
+
+    if (now - lastLog >= LOG_PERIOD_MS) {
+      lastLog = now;
+      StateSnapshot snap = getSnapshot();
+      logSnapshotCsv(snap);
+    }
+
+    if (sdReady && logFile && now - lastFlush >= LOG_FLUSH_PERIOD_MS) {
+      lastFlush = now;
+      logFile.flush();
+    }
+
+    if (now - lastDebug >= DEBUG_PRINT_PERIOD_MS) {
+      lastDebug = now;
+      StateSnapshot snap = getSnapshot();
+
+      Serial.println("=========== A2B STATUS ===========");
+      Serial.print("State: "); Serial.println(stateName(snap.s.runState));
+      Serial.print("Event: "); Serial.println(snap.s.lastEvent);
+      Serial.print("Self: "); Serial.print(snap.s.selfPos.lat, 7); Serial.print(", "); Serial.println(snap.s.selfPos.lon, 7);
+      Serial.print("A: "); Serial.print(snap.s.pointA.lat, 7); Serial.print(", "); Serial.println(snap.s.pointA.lon, 7);
+      Serial.print("B: "); Serial.print(snap.s.pointB.lat, 7); Serial.print(", "); Serial.println(snap.s.pointB.lon, 7);
+      Serial.print("Dist->B: "); Serial.println(snap.s.distanceToTargetM, 2);
+      Serial.print("AB track: "); Serial.println(snap.s.desiredTrackDeg, 2);
+      Serial.print("Bearing->B: "); Serial.println(snap.s.bearingToTargetDeg, 2);
+      Serial.print("Target heading: "); Serial.println(snap.s.targetHeadingDeg, 2);
+      Serial.print("Heading: "); Serial.println(snap.s.headingDeg, 2);
+      Serial.print("Heading err: "); Serial.println(snap.s.headingErrorDeg, 2);
+      Serial.print("Xtrack: "); Serial.println(snap.s.crossTrackErrorM, 2);
+      Serial.print("CmdL: "); Serial.print(snap.s.cmdLeftRpm); Serial.print(" Dir "); Serial.println(snap.s.cmdLeftDir);
+      Serial.print("CmdR: "); Serial.print(snap.s.cmdRightRpm); Serial.print(" Dir "); Serial.println(snap.s.cmdRightDir);
+      Serial.print("FbL: "); Serial.println(snap.s.fbLeftRpm);
+      Serial.print("FbR: "); Serial.println(snap.s.fbRightRpm);
+      Serial.print("Log rows: "); Serial.println(snap.s.logCounter);
+      Serial.print("Log fails: "); Serial.println(snap.s.logFailCounter);
+      Serial.print("Rotor: "); Serial.print(snap.s.cmdRotorRpm); Serial.print(" Dir "); Serial.println(snap.s.cmdRotorDir);
+      Serial.print("Rotor Enable: "); Serial.println(snap.s.rotorEnable ? 1 : 0);
+      Serial.print("GPS chars: "); Serial.println(snap.s.gpsChars);
+      Serial.print("GPS good sentences: "); Serial.println(snap.s.gpsGoodSentences);
+      Serial.print("GPS location age: "); Serial.println(snap.s.gpsLocationAgeMs);
+      Serial.print("Last GPS point age: "); Serial.println(snap.s.lastGpsPointMs == 0 ? 999999 : (snap.millisNow - snap.s.lastGpsPointMs));
+      Serial.print("Last GPS byte age: "); Serial.println(snap.s.lastGpsByteMs == 0 ? 999999 : (snap.millisNow - snap.s.lastGpsByteMs));
+      Serial.print("GPS stale: "); Serial.println(snap.s.gpsStale ? 1 : 0);
+      Serial.print("GPS restarts: "); Serial.println(snap.s.gpsRestartCounter);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+/* ===================== SETUP / LOOP ===================== */
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  initState();
+
+  stateMutex = xSemaphoreCreateMutex();
+  if (!stateMutex) {
+    Serial.println("Mutex create failed");
+    while (1) delay(1000);
+  }
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  GPSSerial.setRxBufferSize(GPS_RX_BUFFER_SIZE);
+  GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+
+  pinMode(PIN_CAN_CS, OUTPUT);
+  pinMode(PIN_SD_CS, OUTPUT);
+  digitalWrite(PIN_CAN_CS, HIGH);
+  digitalWrite(PIN_SD_CS, HIGH);
+
+  SPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI);
+
+  bmmReady = (bmm.begin() == 0);
+  if (bmmReady) {
+    bmm.setOperationMode(BMM150_POWERMODE_NORMAL);
+    bmm.setPresetMode(BMM150_PRESETMODE_REGULAR);
+    bmm.setRate(BMM150_DATA_RATE_10HZ);
+    bmm.setMeasurementXYZ();
+    Serial.println("BMM150 OK");
+  } else {
+    Serial.println("BMM150 not found");
+  }
+
+  canReady = initCAN();
+
+  sdReady = SD.begin(PIN_SD_CS, SPI);
+  if (sdReady) {
+    Serial.println("SD OK");
+    openLogFile();
+  } else {
+    Serial.println("SD FAIL");
+  }
+
+  if (strlen(WIFI_STA_SSID) > 0) {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+    WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
+    Serial.println("WiFi AP+STA started");
+  } else {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+    Serial.println("WiFi AP started");
+  }
+
+  Serial.print("AP IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  setupWebRoutes();
+
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    gState.lastRemoteMs = millis();
+    gState.rotorDirRequest = CMD_FWD;
+    sanitizeRotorLocked();
+    setEventLocked("SYSTEM_READY");
+    xSemaphoreGive(stateMutex);
+  }
+
+  xTaskCreatePinnedToCore(taskSensors, "taskSensors", 8192, NULL, 6, NULL, 0);
+  xTaskCreatePinnedToCore(taskComms, "taskComms", 8192, NULL, 5, NULL, 0);
+  xTaskCreatePinnedToCore(taskControl, "taskControl", 8192, NULL, 4, NULL, 1);
+  xTaskCreatePinnedToCore(taskWebAndLog, "taskWebAndLog", 12288, NULL, 2, NULL, 1);
+}
+
+void loop() {
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
